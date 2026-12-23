@@ -8,6 +8,7 @@
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.3/dist/confetti.browser.min.js"></script>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;700;900&family=Noto+Serif+TC:wght@600;700;900&display=swap" rel="stylesheet" />
@@ -1602,7 +1603,7 @@
                   <div id="arena-my-code" class="font-mono text-2xl font-black tracking-[0.24em] text-amberGold-600 mt-0.5">------</div>
                 </div>
                 <div class="flex flex-wrap items-center gap-1.5">
-                  <button type="button" id="btn-host-arena-room" class="rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:brightness-110 px-3.5 py-2 text-xs font-black text-slate-950 shadow transition">開啟對戰擂台</button>
+                  <button type="button" id="btn-host-arena-room" class="rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:brightness-110 px-3.5 py-2 text-xs font-black text-slate-950 shadow transition">開啟跨裝置擂台</button>
                   <button type="button" id="btn-copy-my-code" class="rounded-xl bg-jade-700 hover:bg-jade-800 px-3 py-2 text-xs font-bold text-white transition">複製</button>
                   <button type="button" id="btn-regen-codes" class="rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 px-3 py-2 text-xs font-bold text-slate-200 transition">重抽驗證碼</button>
                 </div>
@@ -1617,13 +1618,14 @@
                   <label for="arena-pair-input" class="text-xs font-black text-jade-800">玩家二：輸入驗證碼加入對戰擂台</label>
                   <span id="arena-selected-hint" class="text-[11px] font-bold text-amberGold-600"></span>
                 </div>
-                <p class="text-[11px] text-slate-400 mt-1">支援跨分頁即時配對，或同裝置輸入驗證碼指定玩家二與其已擁有神獸即時同台對戰。</p>
+                <p class="text-[11px] text-slate-400 mt-1">支援兩部不同裝置透過網絡即時連線對戰（WebRTC 點對點同步）；亦可使用下方「同機雙人模式」共用一部裝置對決。</p>
               </div>
               <div class="flex flex-col sm:flex-row gap-2">
                 <input id="arena-pair-input" type="text" maxlength="8" autocomplete="off" placeholder="輸入 6 位驗證碼（例：K7M2P9）" class="flex-1 rounded-xl border px-3.5 py-2.5 text-sm font-mono font-black tracking-widest uppercase focus:outline-none focus:ring-2 focus:ring-teal-400" />
-                <button type="button" id="btn-verify-pair-code" class="rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:brightness-110 px-5 py-2.5 text-sm font-black text-white shadow-lg transition whitespace-nowrap">驗證進入擂台</button>
+                <button type="button" id="btn-verify-pair-code" class="rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:brightness-110 px-5 py-2.5 text-sm font-black text-white shadow-lg transition whitespace-nowrap">跨裝置連線加入</button>
               </div>
               <div id="arena-pair-status" class="hidden rounded-lg px-3 py-1.5 text-xs font-bold"></div>
+              <div class="pt-1 flex justify-end"><button type="button" id="btn-local-2p-mode" class="rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 px-3 py-1.5 text-[11px] font-bold text-slate-200 transition">同機雙人模式（共用一部裝置）</button></div>
 
               <!-- Same-Device Player 2 Selector (Appears when verifying room code on same screen) -->
               <div id="arena-p2-setup-box" class="hidden rounded-xl bg-slate-950/85 border border-teal-400/45 p-3 space-y-2.5">
@@ -4718,6 +4720,153 @@
       });
     }
 
+    // --- Real Cross-Device WebRTC P2P Multiplayer (PeerJS) ---
+    const ARENA_PEER_PREFIX = 'dse-wy-pvp-';
+    let arenaPeer = null;
+    let arenaConn = null;
+    let arenaNetRole = null; // 'p1' | 'p2' | null
+    let arenaConnectTimer = null;
+
+    function isOnlineDuel() {
+      return Boolean(battleState && (battleState.localRole === 'p1' || battleState.localRole === 'p2') && arenaConn && arenaConn.open);
+    }
+    function isMyArenaTurn() {
+      if (!battleState) return false;
+      if (battleState.localRole === 'both') return true;
+      return battleState.activeSide === battleState.localRole;
+    }
+    function closeArenaNet(notifyRemote = false) {
+      if (arenaConnectTimer) { clearTimeout(arenaConnectTimer); arenaConnectTimer = null; }
+      if (notifyRemote && arenaConn && arenaConn.open) {
+        try { arenaConn.send({ type: 'LEAVE_DUEL' }); } catch (e) {}
+      }
+      if (arenaConn) { try { arenaConn.close(); } catch (e) {} arenaConn = null; }
+      if (arenaPeer) { try { arenaPeer.destroy(); } catch (e) {} arenaPeer = null; }
+      arenaNetRole = null;
+    }
+    function sendArenaNet(msg) {
+      if (arenaConn && arenaConn.open) {
+        try { arenaConn.send(msg); return true; } catch (e) { console.warn('arena send err', e); }
+      }
+      return false;
+    }
+    function createArenaPeer(peerId) {
+      if (typeof Peer === 'undefined') {
+        return null;
+      }
+      return new Peer(peerId, {
+        debug: 1,
+        config: {
+          iceServers: [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' }
+          ]
+        }
+      });
+    }
+    function serializeParticipant(p) {
+      return {
+        studentId: p.studentId, name: p.name, form: p.form, avatar: p.avatar,
+        beastId: p.meta.id, level: p.level, maxHp: p.maxHp, hp: p.hp,
+        atk: p.atk, def: p.def, crit: p.crit, sp: p.sp, maxSp: p.maxSp, defending: Boolean(p.defending)
+      };
+    }
+    function hydrateParticipant(d) {
+      const meta = BEAST_CATALOG.find(b => b.id === d.beastId) || BEAST_CATALOG[0];
+      return {
+        studentId: d.studentId, name: d.name, form: d.form, avatar: d.avatar,
+        meta, level: d.level || 1, maxHp: d.maxHp, hp: d.hp,
+        atk: d.atk, def: d.def, crit: d.crit, sp: d.sp, maxSp: d.maxSp || 100, defending: Boolean(d.defending)
+      };
+    }
+    function bindArenaConnHandlers(conn, role) {
+      arenaConn = conn;
+      arenaNetRole = role;
+      conn.on('data', (msg) => handleArenaNetMessage(msg));
+      conn.on('close', () => {
+        if (battleState && !battleState.over) {
+          stopBattleTimer();
+          battleState.over = true;
+          battleState.busy = false;
+          battleState.actionUnlocked = false;
+          syncBattleButtons();
+          const banner = document.getElementById('battle-phase-banner');
+          if (banner) {
+            banner.className = 'relative z-10 rounded-xl bg-rose-950/90 border border-rose-400/60 px-4 py-3 mb-3 text-center text-sm font-black text-rose-200';
+            banner.textContent = '對方已離開或網絡斷線，本次跨裝置對戰已結束。';
+          }
+          const postAct = document.getElementById('battle-post-actions');
+          if (postAct) postAct.classList.remove('hidden');
+          showToast('對方已斷線或離開擂台', 'warn');
+        }
+      });
+    }
+    function handleArenaNetMessage(msg) {
+      if (!msg || !msg.type) return;
+      if (msg.type === 'GUEST_HELLO' && arenaNetRole === 'p1') {
+        const rooms = loadArenaRooms();
+        const room = rooms[myArenaInviteCode];
+        if (!room) return;
+        showToast(`玩家二「${msg.p2.name}」已從另一部裝置連線加入！`, 'success');
+        const hostStatus = document.getElementById('arena-host-status');
+        if (hostStatus) {
+          hostStatus.textContent = `連線成功！玩家二「${msg.p2.name}」已加入，正在開啟同步擂台…`;
+          hostStatus.className = 'rounded-lg bg-emerald-950/85 border border-emerald-400/50 px-3 py-2 text-xs font-bold text-emerald-200';
+        }
+        startTwoPlayerDuel(room, msg.p2, 'p1', true);
+      } else if (msg.type === 'START_DUEL' && arenaNetRole === 'p2') {
+        if (arenaConnectTimer) { clearTimeout(arenaConnectTimer); arenaConnectTimer = null; }
+        battleState = {
+          room: msg.room, p2Data: msg.p2Data, localRole: 'p2',
+          p1: hydrateParticipant(msg.p1), p2: hydrateParticipant(msg.p2),
+          selectedTexts: msg.selectedTexts, diff: msg.diff,
+          rewardCoins: msg.rewardCoins, rewardStones: msg.rewardStones, rewardExp: msg.rewardExp,
+          round: msg.round, activeSide: msg.activeSide, actionUnlocked: false, busy: false, over: false, curQuestion: msg.firstQuestion
+        };
+        openArenaBattleStageUI();
+        renderQuestionOnUI(msg.firstQuestion);
+      } else if (msg.type === 'NEW_ROUND' && arenaNetRole === 'p2') {
+        if (!battleState) return;
+        battleState.round = msg.round;
+        battleState.activeSide = msg.activeSide;
+        battleState.p1 = hydrateParticipant(msg.p1);
+        battleState.p2 = hydrateParticipant(msg.p2);
+        battleState.actionUnlocked = false;
+        battleState.busy = false;
+        battleState.curQuestion = msg.question;
+        renderQuestionOnUI(msg.question);
+      } else if (msg.type === 'ANSWER_INTENT' && arenaNetRole === 'p1') {
+        if (!battleState || battleState.activeSide !== 'p2') return;
+        handleBattleQuizAnswer(msg.choiceIdx, msg.isTimeout, true);
+      } else if (msg.type === 'ANSWER_RESULT' && arenaNetRole === 'p2') {
+        if (!battleState) return;
+        applyAnswerResultUI(msg.choiceIdx, msg.isTimeout, msg.isCorrect);
+      } else if (msg.type === 'ACTION_INTENT' && arenaNetRole === 'p1') {
+        if (!battleState || battleState.activeSide !== 'p2') return;
+        executePlayerAction(msg.actionType, true);
+      } else if (msg.type === 'ACTION_EXEC' && arenaNetRole === 'p2') {
+        if (!battleState) return;
+        applyRemoteActionExec(msg);
+      } else if (msg.type === 'FINISH_DUEL' && arenaNetRole === 'p2') {
+        if (!battleState || battleState.over) return;
+        finishBattle(msg.winnerSide, true);
+      } else if (msg.type === 'LEAVE_DUEL') {
+        if (battleState && !battleState.over) {
+          stopBattleTimer();
+          battleState.over = true;
+          syncBattleButtons();
+          const banner = document.getElementById('battle-phase-banner');
+          if (banner) {
+            banner.className = 'relative z-10 rounded-xl bg-rose-950/90 border border-rose-400/60 px-4 py-3 mb-3 text-center text-sm font-black text-rose-200';
+            banner.textContent = '對方已主動離開擂台，對戰結束。';
+          }
+          const postAct = document.getElementById('battle-post-actions');
+          if (postAct) postAct.classList.remove('hidden');
+          showToast('對方已離開擂台', 'warn');
+        }
+      }
+    }
+
     const ARENA_ROOMS_KEY = 'hkdse_arena_rooms_v1';
     const arenaChannel = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('hkdse_arena_pvp_v1') : null;
     let arenaSelectedHostBeastId = null;
@@ -4811,12 +4960,50 @@
       };
       saveArenaRooms(rooms);
       const hostStatus = document.getElementById('arena-host-status');
+      const beastName = (BEAST_CATALOG.find(b => b.id === beastId) || BEAST_CATALOG[0]).name;
+      closeArenaNet(false);
+      const peer = createArenaPeer(ARENA_PEER_PREFIX + code);
+      if (!peer) {
+        if (hostStatus) {
+          hostStatus.textContent = '跨裝置連線元件未載入（可能處於離線環境），請確認網絡連線或改用「同機雙人模式」。';
+          hostStatus.className = 'rounded-lg bg-rose-950/85 border border-rose-500/45 px-3 py-2 text-xs font-bold text-rose-200';
+          hostStatus.classList.remove('hidden');
+        }
+        SFX.wrong();
+        return;
+      }
+      arenaPeer = peer;
+      arenaNetRole = 'p1';
       if (hostStatus) {
-        hostStatus.textContent = `對戰擂台已開啟！驗證碼：${code}（出戰神獸：${(BEAST_CATALOG.find(b => b.id === beastId) || BEAST_CATALOG[0]).name}）。另一名玩家輸入此驗證碼即可進入同一戰鬥擂台！`;
+        hostStatus.textContent = `正在建立跨裝置擂台連線（驗證碼：${code}）…`;
+        hostStatus.className = 'rounded-lg bg-amber-950/60 border border-amber-400/40 px-3 py-2 text-xs font-bold text-amber-200';
         hostStatus.classList.remove('hidden');
       }
-      SFX.correct();
-      showToast(`已開啟對戰擂台，驗證碼：${code}`, 'success');
+      peer.on('open', () => {
+        if (hostStatus) {
+          hostStatus.textContent = `跨裝置擂台已開啟！驗證碼：${code}（出戰：${beastName}）— 等待另一部裝置輸入驗證碼連線中…`;
+          hostStatus.className = 'rounded-lg bg-emerald-950/80 border border-emerald-400/45 px-3 py-2 text-xs font-bold text-emerald-200';
+        }
+        SFX.correct();
+        showToast(`跨裝置擂台已開啟！驗證碼：${code}`, 'success');
+      });
+      peer.on('connection', (conn) => {
+        if (arenaConn && arenaConn.open) {
+          try { conn.close(); } catch (e) {}
+          return;
+        }
+        bindArenaConnHandlers(conn, 'p1');
+      });
+      peer.on('error', (err) => {
+        const msg = err && err.type === 'unavailable-id'
+          ? `驗證碼「${code}」已被佔用，請按「重抽驗證碼」後再開啟！`
+          : `跨裝置連線失敗（${err?.type || '網絡錯誤'}），請確認雙方皆有網絡連線。`;
+        if (hostStatus) {
+          hostStatus.textContent = msg;
+          hostStatus.className = 'rounded-lg bg-rose-950/85 border border-rose-500/45 px-3 py-2 text-xs font-bold text-rose-200';
+        }
+        SFX.wrong();
+      });
     }
 
     function populateP2BeastOptions(studentId) {
@@ -4877,35 +5064,91 @@
         return;
       }
 
-      // Same-device 2-player flow (or entering a cross-device valid room code): let Player 2 pick their account & owned beast
-      if (!room) {
-        room = {
-          code: entered,
-          hostStudentId: stu.id,
-          hostName: stu.name,
-          hostForm: stu.form,
-          hostAvatar: stu.wardrobe.equipped,
-          hostBeastId: myBeastId,
-          hostBeastLv: (stu.beasts[myBeastId] || { level: 1 }).level,
-          selectedTexts: [...arenaSettings.selectedTexts],
-          diff: arenaSettings.diff,
-          theme: arenaSettings.theme
-        };
+      // Real Cross-Device WebRTC PeerJS join
+      closeArenaNet(false);
+      const peer = createArenaPeer(ARENA_PEER_PREFIX + entered + '-g-' + Math.random().toString(36).slice(2, 6).toUpperCase());
+      if (!peer) {
+        statusEl.className = 'rounded-lg px-3 py-1.5 text-xs font-bold bg-rose-950/80 border border-rose-500/40 text-rose-200';
+        statusEl.textContent = '跨裝置連線元件未載入（可能處於離線環境），請確認網絡連線或改用「同機雙人模式」。';
+        statusEl.classList.remove('hidden');
+        SFX.wrong();
+        return;
       }
-      pendingJoinRoom = room;
+      arenaPeer = peer;
+      arenaNetRole = 'p2';
+      statusEl.className = 'rounded-lg px-3 py-1.5 text-xs font-bold bg-amber-950/80 border border-amber-400/45 text-amber-200';
+      statusEl.textContent = `正在跨裝置連線至驗證碼「${entered}」的擂台…`;
+      statusEl.classList.remove('hidden');
+
+      const myBeastState = stu.beasts[myBeastId] || { level: 1, bonusAtk: 0 };
+      const myStats = getBeastStats(myBeastId, myBeastState);
+      const p2Payload = {
+        studentId: stu.id, name: stu.name, form: stu.form, avatar: stu.wardrobe.equipped,
+        beastId: myBeastId, level: myBeastState.level || 1,
+        maxHp: myStats.hp, atk: myStats.atk, def: myStats.def, crit: myStats.crit
+      };
+
+      arenaConnectTimer = setTimeout(() => {
+        if (!arenaConn || !arenaConn.open) {
+          closeArenaNet(false);
+          statusEl.className = 'rounded-lg px-3 py-1.5 text-xs font-bold bg-rose-950/85 border border-rose-500/45 text-rose-200';
+          statusEl.textContent = `連線逾時：找不到驗證碼「${entered}」的跨裝置擂台。請確認房主已按「開啟跨裝置擂台」且雙方皆有網絡連線。`;
+          SFX.wrong();
+        }
+      }, 10000);
+
+      peer.on('open', () => {
+        const conn = peer.connect(ARENA_PEER_PREFIX + entered, { reliable: true });
+        bindArenaConnHandlers(conn, 'p2');
+        conn.on('open', () => {
+          if (arenaConnectTimer) { clearTimeout(arenaConnectTimer); arenaConnectTimer = null; }
+          statusEl.className = 'rounded-lg px-3 py-1.5 text-xs font-bold bg-emerald-950/85 border border-emerald-400/50 text-emerald-200';
+          statusEl.textContent = `已連線至「${entered}」！正在同步雙方神獸進入擂台…`;
+          sendArenaNet({ type: 'GUEST_HELLO', p2: p2Payload });
+          SFX.correct();
+        });
+      });
+
+      peer.on('error', (err) => {
+        if (arenaConnectTimer) { clearTimeout(arenaConnectTimer); arenaConnectTimer = null; }
+        statusEl.className = 'rounded-lg px-3 py-1.5 text-xs font-bold bg-rose-950/85 border border-rose-500/45 text-rose-200';
+        statusEl.textContent = err && err.type === 'peer-unavailable'
+          ? `找不到驗證碼「${entered}」的跨裝置擂台，請確認房主已開啟擂台並核對 6 位驗證碼。`
+          : `跨裝置連線失敗（${err?.type || '網絡錯誤'}），請稍後再試或改用「同機雙人模式」。`;
+        closeArenaNet(false);
+        SFX.wrong();
+      });
+    }
+
+    function openLocalTwoPlayerSetup() {
+      const stu = curStudent();
+      const myBeastId = (arenaSelectedHostBeastId && stu.beasts[arenaSelectedHostBeastId]?.unlocked) ? arenaSelectedHostBeastId : stu.activeBeastId;
+      if (!arenaSettings.selectedTexts || arenaSettings.selectedTexts.length === 0) {
+        showToast('請先在下方勾選至少 1 篇十二篇範文作為出題範圍！', 'warn');
+        SFX.wrong();
+        return;
+      }
+      pendingJoinRoom = {
+        code: 'LOCAL',
+        hostStudentId: stu.id, hostName: stu.name, hostForm: stu.form, hostAvatar: stu.wardrobe.equipped,
+        hostBeastId: myBeastId, hostBeastLv: (stu.beasts[myBeastId] || { level: 1 }).level,
+        selectedTexts: [...arenaSettings.selectedTexts], diff: arenaSettings.diff, theme: arenaSettings.theme
+      };
       const selStu = document.getElementById('arena-p2-student-select');
       const allStus = Object.values(appState.students);
-      const others = allStus.filter(s => s.id !== room.hostStudentId);
+      const others = allStus.filter(s => s.id !== stu.id);
       const list = others.length ? others : allStus;
       if (selStu) {
         selStu.innerHTML = list.map(s => `<option value="${s.id}">${s.form}・${s.name}（Lv.${getPlayerLevel(s)}）</option>`).join('');
         populateP2BeastOptions(selStu.value);
       }
-      statusEl.className = 'rounded-lg px-3 py-1.5 text-xs font-bold bg-emerald-950/85 border border-emerald-400/50 text-emerald-200';
-      statusEl.textContent = `驗證碼 ${entered} 通過！請選擇玩家二及出戰神獸即可進入同一對戰擂台。`;
-      statusEl.classList.remove('hidden');
       document.getElementById('arena-p2-setup-box').classList.remove('hidden');
-      SFX.correct();
+      const statusEl = document.getElementById('arena-pair-status');
+      if (statusEl) {
+        statusEl.className = 'rounded-lg px-3 py-1.5 text-xs font-bold bg-emerald-950/85 border border-emerald-400/50 text-emerald-200';
+        statusEl.textContent = '同機雙人模式：請選擇玩家二帳號與出戰神獸。';
+        statusEl.classList.remove('hidden');
+      }
     }
 
     if (arenaChannel) {
@@ -5041,7 +5284,7 @@
       }
     }
 
-    function startTwoPlayerDuel(room, p2Data, localRole = 'both') {
+    function startTwoPlayerDuel(room, p2Data, localRole = 'both', broadcastStart = false) {
       stopBattleTimer();
       const p1Stu = appState.students[room.hostStudentId] || curStudent();
       const p2Stu = appState.students[p2Data.studentId] || null;
@@ -5050,7 +5293,9 @@
       const p1State = (p1Stu && p1Stu.beasts[p1Meta.id]) || { level: room.hostBeastLv || 1, bonusAtk: 0 };
       const p2State = (p2Stu && p2Stu.beasts[p2Meta.id]) || { level: p2Data.level || 1, bonusAtk: 0 };
       const p1Stats = getBeastStats(p1Meta.id, p1State);
-      const p2Stats = getBeastStats(p2Meta.id, p2State);
+      const p2Stats = p2Data.maxHp
+        ? { hp: p2Data.maxHp, atk: p2Data.atk, def: p2Data.def, crit: p2Data.crit }
+        : getBeastStats(p2Meta.id, p2State);
 
       const diffMult = room.diff === '奪星' ? 1.5 : room.diff === '進階' ? 1.25 : 1.0;
       const rewardCoins = Math.round(90 * diffMult);
@@ -5075,9 +5320,21 @@
         round: 1, activeSide: 'p1', actionUnlocked: false, busy: false, over: false, curQuestion: null
       };
 
-      applyArenaTheme();
-      document.getElementById('arena-lobby').classList.add('hidden');
-      document.getElementById('arena-battle-stage').classList.remove('hidden');
+      if (broadcastStart && arenaConn && arenaConn.open) {
+        openArenaBattleStageUI();
+        const firstQ = pickArenaQuestion(battleState);
+        battleState.curQuestion = firstQ;
+        sendArenaNet({
+          type: 'START_DUEL', room, p2Data,
+          p1: serializeParticipant(battleState.p1), p2: serializeParticipant(battleState.p2),
+          selectedTexts: battleState.selectedTexts, diff: battleState.diff,
+          rewardCoins, rewardStones, rewardExp,
+          round: 1, activeSide: 'p1', firstQuestion: firstQ
+        });
+        renderQuestionOnUI(firstQ);
+        return;
+      }
+      openArenaBattleStageUI();
       document.getElementById('battle-title').textContent = `對戰擂台：${battleState.p1.name} vs ${battleState.p2.name}`;
       const codePill = document.getElementById('battle-room-code-pill');
       if (codePill) codePill.textContent = `驗證碼 ${room.code}`;
@@ -5087,7 +5344,7 @@
       document.getElementById('battle-player-beast-name').textContent = `${p1Meta.name} Lv.${battleState.p1.level}`;
       const p1Tag = document.getElementById('battle-player-vfx-tag');
       if (p1Tag) { p1Tag.textContent = getBeastVfx(p1Meta.id).label; p1Tag.style.color = getBeastVfx(p1Meta.id).p1; }
-      document.getElementById('battle-player-art').innerHTML = `<div class="h-36 w-36 rounded-2xl overflow-hidden shadow-lg border-2 border-teal-400/50">${renderBeastVisual(p1Meta.id, 'w-full h-full', (curStudent()?.beasts?.[p1Meta.id]?.level || 1))}</div>`;
+      document.getElementById('battle-player-art').innerHTML = `<div class="h-36 w-36 rounded-2xl overflow-hidden shadow-lg border-2 border-teal-400/50">${renderBeastVisual(p1Meta.id, 'w-full h-full', battleState.p1.level || 1)}</div>`;
 
       const p2Av = document.getElementById('battle-enemy-avatar');
       if (p2Av) p2Av.innerHTML = renderAvatarSVG(battleState.p2.avatar || curStudent().wardrobe.equipped);
@@ -5095,7 +5352,7 @@
       document.getElementById('battle-enemy-beast-name').textContent = `${p2Meta.name} Lv.${battleState.p2.level}`;
       const p2Tag = document.getElementById('battle-enemy-vfx-tag');
       if (p2Tag) { p2Tag.textContent = getBeastVfx(p2Meta.id).label; p2Tag.style.color = getBeastVfx(p2Meta.id).p1; }
-      document.getElementById('battle-enemy-art').innerHTML = `<div class="h-36 w-36 rounded-2xl overflow-hidden shadow-lg border-2 border-rose-500/50">${renderBeastVisual(p2Meta.id, 'w-full h-full', (battleState?.enemy?.level || 1))}</div>`;
+      document.getElementById('battle-enemy-art').innerHTML = `<div class="h-36 w-36 rounded-2xl overflow-hidden shadow-lg border-2 border-rose-500/50">${renderBeastVisual(p2Meta.id, 'w-full h-full', battleState.p2.level || 1)}</div>`;
 
       const postAct = document.getElementById('battle-post-actions');
       if (postAct) postAct.classList.add('hidden');
@@ -5106,6 +5363,173 @@
     }
 
     // Compatibility alias for rematch button
+    function openArenaBattleStageUI() {
+      const bs = battleState;
+      if (!bs) return;
+      const p1Meta = bs.p1.meta;
+      const p2Meta = bs.p2.meta;
+      applyArenaTheme();
+      document.getElementById('arena-lobby').classList.add('hidden');
+      document.getElementById('arena-battle-stage').classList.remove('hidden');
+      const roleTag = bs.localRole === 'p1' ? '（你是玩家一）' : (bs.localRole === 'p2' ? '（你是玩家二）' : '（同機雙人）');
+      document.getElementById('battle-title').textContent = `對戰擂台：${bs.p1.name} vs ${bs.p2.name} ${roleTag}`;
+      const codePill = document.getElementById('battle-room-code-pill');
+      if (codePill) codePill.textContent = bs.room.code === 'LOCAL' ? '同機模式' : `跨裝置 ${bs.room.code}`;
+      document.getElementById('battle-player-avatar').innerHTML = renderAvatarSVG(bs.p1.avatar);
+      document.getElementById('battle-player-name').textContent = `${bs.p1.name} (${bs.p1.form})`;
+      document.getElementById('battle-player-beast-name').textContent = `${p1Meta.name} Lv.${bs.p1.level}`;
+      const p1Tag = document.getElementById('battle-player-vfx-tag');
+      if (p1Tag) { p1Tag.textContent = getBeastVfx(p1Meta.id).label; p1Tag.style.color = getBeastVfx(p1Meta.id).p1; }
+      document.getElementById('battle-player-art').innerHTML = `<div class="h-36 w-36 rounded-2xl overflow-hidden shadow-lg border-2 border-teal-400/50">${renderBeastVisual(p1Meta.id, 'w-full h-full', bs.p1.level || 1)}</div>`;
+      const p2Av = document.getElementById('battle-enemy-avatar');
+      if (p2Av) p2Av.innerHTML = renderAvatarSVG(bs.p2.avatar || curStudent().wardrobe.equipped);
+      document.getElementById('battle-enemy-player').textContent = `${bs.p2.name} (${bs.p2.form})`;
+      document.getElementById('battle-enemy-beast-name').textContent = `${p2Meta.name} Lv.${bs.p2.level}`;
+      const p2Tag = document.getElementById('battle-enemy-vfx-tag');
+      if (p2Tag) { p2Tag.textContent = getBeastVfx(p2Meta.id).label; p2Tag.style.color = getBeastVfx(p2Meta.id).p1; }
+      document.getElementById('battle-enemy-art').innerHTML = `<div class="h-36 w-36 rounded-2xl overflow-hidden shadow-lg border-2 border-rose-500/50">${renderBeastVisual(p2Meta.id, 'w-full h-full', bs.p2.level || 1)}</div>`;
+      const postAct = document.getElementById('battle-post-actions');
+      if (postAct) postAct.classList.add('hidden');
+      document.getElementById('battle-log').innerHTML = '';
+      appendBattleLog(`【${bs.room.code === 'LOCAL' ? '同機雙人' : '跨裝置連線 ' + bs.room.code}】${bs.p1.name}（${p1Meta.name}）vs ${bs.p2.name}（${p2Meta.name}）對決開始！`);
+      updateBattleBars();
+      syncBattleButtons();
+    }
+
+    function pickArenaQuestion(bs) {
+      let pool = QUESTION_BANK;
+      if (Array.isArray(bs.selectedTexts) && bs.selectedTexts.length > 0) {
+        const byTexts = pool.filter(q => bs.selectedTexts.includes(q.textId));
+        if (byTexts.length) pool = byTexts;
+      }
+      if (bs.diff && bs.diff !== 'all') {
+        const filtered = pool.filter(q => q.diff === bs.diff);
+        if (filtered.length) pool = filtered;
+      }
+      return pool[Math.floor(Math.random() * pool.length)];
+    }
+
+    function renderQuestionOnUI(q) {
+      const bs = battleState;
+      if (!bs || bs.over || !q) return;
+      stopBattleTimer();
+      bs.actionUnlocked = false;
+      bs.busy = false;
+      bs.curQuestion = q;
+      const actor = bs[bs.activeSide];
+      const sideLabel = bs.activeSide === 'p1' ? '玩家一' : '玩家二';
+      const mine = isMyArenaTurn();
+      updateBattleBars();
+      syncBattleButtons();
+
+      const banner = document.getElementById('battle-phase-banner');
+      banner.className = bs.activeSide === 'p1'
+        ? 'relative z-10 rounded-xl bg-teal-950/80 border border-teal-400/45 px-4 py-2.5 mb-3 text-center text-xs sm:text-sm font-black text-teal-200'
+        : 'relative z-10 rounded-xl bg-rose-950/80 border border-rose-400/45 px-4 py-2.5 mb-3 text-center text-xs sm:text-sm font-black text-rose-200';
+      banner.textContent = bs.localRole === 'both'
+        ? `【第 ${bs.round} 回合・輪到 ${sideLabel}「${actor.name}」作答】限時 20 秒，答對可操作【${actor.meta.name}】一次！`
+        : (mine
+            ? `【第 ${bs.round} 回合・輪到你作答！】限時 20 秒，答對即可操作【${actor.meta.name}】！`
+            : `【第 ${bs.round} 回合・等待對手「${actor.name}」作答中…】`);
+
+      const qBox = document.getElementById('battle-quiz-box');
+      qBox.classList.remove('hidden');
+      const tMeta = TWELVE_TEXTS.find(t => t.id === q.textId);
+      document.getElementById('battle-quiz-meta').textContent = `${sideLabel}「${actor.name}」答題中・《${tMeta ? tMeta.title : '十二篇範文'}》`;
+      document.getElementById('battle-quiz-diff-badge').textContent = q.diff === '奪星' ? '奪星 5**' : q.diff;
+      const qQuote = document.getElementById('battle-quiz-quote');
+      if (q.excerpt) { qQuote.textContent = q.excerpt; qQuote.classList.remove('hidden'); } else { qQuote.classList.add('hidden'); }
+      document.getElementById('battle-quiz-stem').textContent = q.question;
+      document.getElementById('battle-quiz-feedback').classList.add('hidden');
+
+      const optEl = document.getElementById('battle-quiz-options');
+      optEl.innerHTML = q.options.map((opt, idx) => `
+        <button data-bqopt="${idx}" ${mine ? '' : 'disabled'} class="text-left rounded-xl bg-slate-800/90 border border-amberGold-500/30 ${mine ? 'hover:border-teal-400 hover:bg-teal-950/60' : 'opacity-60 cursor-not-allowed'} px-3.5 py-2.5 text-xs sm:text-sm font-semibold text-slate-100 transition">
+          <span class="font-black text-amberGold-600 mr-1.5">${['A','B','C','D'][idx]}.</span>${opt}
+        </button>
+      `).join('');
+      if (mine) {
+        optEl.querySelectorAll('[data-bqopt]').forEach(btn => {
+          btn.addEventListener('click', () => handleBattleQuizAnswer(Number(btn.dataset.bqopt), false, false));
+        });
+      }
+      startBattleTurnTimer();
+    }
+
+    function applyAnswerResultUI(choiceIdx, isTimeout, isCorrect) {
+      const bs = battleState;
+      if (!bs) return;
+      stopBattleTimer();
+      const q = bs.curQuestion;
+      const actor = bs[bs.activeSide];
+      const sideLabel = bs.activeSide === 'p1' ? '玩家一' : '玩家二';
+      const mine = isMyArenaTurn();
+      const optEl = document.getElementById('battle-quiz-options');
+      optEl.querySelectorAll('button').forEach((b, i) => {
+        b.disabled = true;
+        if (i === q.answer) b.classList.add('border-emerald-400', 'bg-emerald-950/80', 'text-emerald-200');
+        else if (i === choiceIdx && !isCorrect) b.classList.add('border-rose-400', 'bg-rose-950/80', 'text-rose-200');
+      });
+      const fb = document.getElementById('battle-quiz-feedback');
+      fb.classList.remove('hidden');
+      if (isCorrect) {
+        SFX.correct();
+        bs.actionUnlocked = true;
+        fb.className = 'mt-3 rounded-xl px-3.5 py-2.5 text-xs bg-emerald-950/85 border border-emerald-500/45 text-emerald-100';
+        fb.innerHTML = `<div class="font-bold text-emerald-300">${sideLabel}「${actor.name}」答對了！${mine ? '請點選上方招式！' : '等待對手選擇招式…'}</div><div class="mt-1 text-slate-200 leading-relaxed">文言點撥：${q.explanation}</div>`;
+        const banner = document.getElementById('battle-phase-banner');
+        banner.className = 'relative z-10 rounded-xl bg-emerald-950/85 border border-emerald-400/50 px-4 py-2.5 mb-3 text-center text-xs sm:text-sm font-black text-emerald-200';
+        banner.textContent = mine
+          ? `試題通過！請選擇招式：普攻／防禦${actor.sp >= actor.maxSp ? '／必殺技已就緒！' : ''}`
+          : `對手「${actor.name}」答對！等待對方出招…`;
+        appendBattleLog(`第 ${bs.round} 回合：${sideLabel}「${actor.name}」答對範文試題，解鎖神獸操作！`);
+        syncBattleButtons();
+      } else {
+        SFX.wrong();
+        bs.busy = true;
+        const reason = isTimeout ? '20 秒超時未答' : `答錯了（正解：${['A','B','C','D'][q.answer]}）`;
+        fb.className = 'mt-3 rounded-xl px-3.5 py-2.5 text-xs bg-rose-950/85 border border-rose-500/45 text-rose-100';
+        fb.innerHTML = `<div class="font-bold text-rose-300">${sideLabel}「${actor.name}」${reason}，失去本次操作機會！即將輪到對手。</div><div class="mt-1 text-slate-200 leading-relaxed">文言點撥：${q.explanation}</div>`;
+        appendBattleLog(`第 ${bs.round} 回合：${sideLabel}「${actor.name}」${reason}，失去一次操作機會！`);
+        if (bs.localRole !== 'p2') {
+          setTimeout(() => {
+            if (!battleState || battleState.over) return;
+            document.getElementById('battle-quiz-box').classList.add('hidden');
+            advanceArenaTurn();
+          }, 2100);
+        }
+      }
+    }
+
+    function applyRemoteActionExec(msg) {
+      const bs = battleState;
+      if (!bs) return;
+      document.getElementById('battle-quiz-box').classList.add('hidden');
+      bs.actionUnlocked = false;
+      bs.busy = true;
+      syncBattleButtons();
+      const actor = bs[msg.attackerSide];
+      const atkArtId = msg.attackerSide === 'p1' ? 'battle-player-art' : 'battle-enemy-art';
+      const defArtId = msg.targetSide === 'p1' ? 'battle-player-art' : 'battle-enemy-art';
+      triggerArenaBeastVfx(msg.attackerSide, msg.targetSide, msg.actionType === 'defend' ? 'defend' : (msg.actionType === 'ultimate' ? 'ultimate' : 'normal'), actor.meta, msg.skillName);
+      if (msg.actionType === 'defend') playArenaSfx('def');
+      else if (msg.actionType === 'ultimate') playArenaSfx('ult');
+      else playArenaSfx('atk');
+      const delay = msg.actionType === 'ultimate' ? 620 : (msg.actionType === 'defend' ? 0 : 180);
+      setTimeout(() => {
+        bs.p1 = hydrateParticipant(msg.p1After);
+        bs.p2 = hydrateParticipant(msg.p2After);
+        if (msg.actionType === 'defend') {
+          spawnDmgPopup(atkArtId, `護盾 +${msg.heal} HP`, 'text-sky-300 text-xl');
+        } else {
+          playArenaSfx('hit');
+          spawnDmgPopup(defArtId, msg.popupText, msg.popupCls);
+        }
+        appendBattleLog(msg.logMsg);
+        updateBattleBars();
+      }, delay);
+    }
+
     function startBattle() {
       if (battleState && battleState.room && battleState.p2Data) {
         startTwoPlayerDuel(battleState.room, battleState.p2Data, battleState.localRole);
@@ -5148,7 +5572,7 @@
     function syncBattleButtons() {
       const bs = battleState;
       const actor = bs ? bs[bs.activeSide] : null;
-      const canAct = bs && !bs.over && !bs.busy && bs.actionUnlocked;
+      const canAct = bs && !bs.over && !bs.busy && bs.actionUnlocked && isMyArenaTurn();
       if (actor) {
         const sk = actor.meta.skills;
         document.getElementById('btn-atk-name').textContent = `普攻・${sk.normal.name}`;
@@ -5189,7 +5613,7 @@
         if (battleTimeLeft > 0 && battleTimeLeft <= 3) playArenaSfx('tick');
         if (battleTimeLeft <= 0) {
           stopBattleTimer();
-          handleBattleQuizAnswer(-1, true);
+          if (isMyArenaTurn()) handleBattleQuizAnswer(-1, true, false);
         }
       }, 1000);
     }
@@ -5205,66 +5629,34 @@
     function prepareBattleRound() {
       const bs = battleState;
       if (!bs || bs.over) return;
-      stopBattleTimer();
-      bs.actionUnlocked = false;
-      bs.busy = false;
-      const actor = bs[bs.activeSide];
-      const sideLabel = bs.activeSide === 'p1' ? '玩家一' : '玩家二';
-      updateBattleBars();
-      syncBattleButtons();
-
-      const banner = document.getElementById('battle-phase-banner');
-      banner.className = bs.activeSide === 'p1'
-        ? 'relative z-10 rounded-xl bg-teal-950/80 border border-teal-400/45 px-4 py-2.5 mb-3 text-center text-xs sm:text-sm font-black text-teal-200'
-        : 'relative z-10 rounded-xl bg-rose-950/80 border border-rose-400/45 px-4 py-2.5 mb-3 text-center text-xs sm:text-sm font-black text-rose-200';
-      banner.textContent = `【第 ${bs.round} 回合・輪到 ${sideLabel}「${actor.name}」作答】限時 20 秒，答對可操作【${actor.meta.name}】一次！`;
-
-      let pool = QUESTION_BANK;
-      if (Array.isArray(bs.selectedTexts) && bs.selectedTexts.length > 0) {
-        const byTexts = pool.filter(q => bs.selectedTexts.includes(q.textId));
-        if (byTexts.length) pool = byTexts;
+      if (bs.localRole === 'p2') return; // Guest waits for Host NEW_ROUND
+      const q = pickArenaQuestion(bs);
+      if (isOnlineDuel()) {
+        sendArenaNet({
+          type: 'NEW_ROUND', round: bs.round, activeSide: bs.activeSide, question: q,
+          p1: serializeParticipant(bs.p1), p2: serializeParticipant(bs.p2)
+        });
       }
-      if (bs.diff && bs.diff !== 'all') {
-        const filtered = pool.filter(q => q.diff === bs.diff);
-        if (filtered.length) pool = filtered;
-      }
-      const q = pool[Math.floor(Math.random() * pool.length)];
-      bs.curQuestion = q;
-
-      const qBox = document.getElementById('battle-quiz-box');
-      qBox.classList.remove('hidden');
-      const tMeta = TWELVE_TEXTS.find(t => t.id === q.textId);
-      document.getElementById('battle-quiz-meta').textContent = `${sideLabel}「${actor.name}」答題中・《${tMeta ? tMeta.title : '十二篇範文'}》`;
-      document.getElementById('battle-quiz-diff-badge').textContent = q.diff === '奪星' ? '奪星 5**' : q.diff;
-      const qQuote = document.getElementById('battle-quiz-quote');
-      if (q.excerpt) { qQuote.textContent = q.excerpt; qQuote.classList.remove('hidden'); } else { qQuote.classList.add('hidden'); }
-      document.getElementById('battle-quiz-stem').textContent = q.question;
-      const fb = document.getElementById('battle-quiz-feedback');
-      fb.classList.add('hidden');
-
-      const optEl = document.getElementById('battle-quiz-options');
-      optEl.innerHTML = q.options.map((opt, idx) => `
-        <button data-bqopt="${idx}" class="text-left rounded-xl bg-slate-800/90 border border-amberGold-500/30 hover:border-teal-400 hover:bg-teal-950/60 px-3.5 py-2.5 text-xs sm:text-sm font-semibold text-slate-100 transition">
-          <span class="font-black text-amberGold-600 mr-1.5">${['A','B','C','D'][idx]}.</span>${opt}
-        </button>
-      `).join('');
-
-      optEl.querySelectorAll('[data-bqopt]').forEach(btn => {
-        btn.addEventListener('click', () => handleBattleQuizAnswer(Number(btn.dataset.bqopt), false));
-      });
-
-      startBattleTurnTimer();
+      renderQuestionOnUI(q);
     }
 
-    function handleBattleQuizAnswer(choiceIdx, isTimeout = false) {
+    function handleBattleQuizAnswer(choiceIdx, isTimeout = false, fromRemote = false) {
       const bs = battleState;
       if (!bs || bs.over || bs.actionUnlocked || bs.busy) return;
+      if (!fromRemote && bs.localRole === 'p2' && isOnlineDuel()) {
+        stopBattleTimer();
+        sendArenaNet({ type: 'ANSWER_INTENT', choiceIdx, isTimeout });
+        return;
+      }
       stopBattleTimer();
       const q = bs.curQuestion;
-      const actor = bs[bs.activeSide];
-      const sideLabel = bs.activeSide === 'p1' ? '玩家一' : '玩家二';
       const isCorrect = !isTimeout && choiceIdx === q.answer;
-      recordBattleAnswer(q, isCorrect, isTimeout ? -1 : choiceIdx);
+      if (!fromRemote) recordBattleAnswer(q, isCorrect, isTimeout ? -1 : choiceIdx);
+      if (isOnlineDuel() && bs.localRole === 'p1') {
+        sendArenaNet({ type: 'ANSWER_RESULT', choiceIdx, isTimeout, isCorrect });
+      }
+      applyAnswerResultUI(choiceIdx, isTimeout, isCorrect);
+      return;
 
       const optEl = document.getElementById('battle-quiz-options');
       optEl.querySelectorAll('button').forEach((b, i) => {
@@ -5301,9 +5693,15 @@
       }
     }
 
-    function executePlayerAction(type) {
+    function executePlayerAction(type, fromRemote = false) {
       const bs = battleState;
       if (!bs || bs.over || bs.busy || !bs.actionUnlocked) return;
+      if (!fromRemote && bs.localRole === 'p2' && isOnlineDuel()) {
+        sendArenaNet({ type: 'ACTION_INTENT', actionType: type });
+        bs.actionUnlocked = false;
+        syncBattleButtons();
+        return;
+      }
       const attackerSide = bs.activeSide;
       const targetSide = attackerSide === 'p1' ? 'p2' : 'p1';
       const actor = bs[attackerSide];
@@ -5329,7 +5727,11 @@
         playArenaSfx('def');
         triggerArenaBeastVfx(attackerSide, targetSide, 'defend', actor.meta, sk.defend.name);
         spawnDmgPopup(atkArtId, `護盾 +${heal} HP`, 'text-sky-300 text-xl');
-        appendBattleLog(`${sideLabel}「${actor.name}」的【${actor.meta.name}】發動防禦技【${sk.defend.name}】！減傷 60% 並回復 ${heal} 氣血，靈氣 +25！`);
+        const dLog = `${sideLabel}「${actor.name}」的【${actor.meta.name}】發動防禦技【${sk.defend.name}】！減傷 60% 並回復 ${heal} 氣血，靈氣 +25！`;
+        appendBattleLog(dLog);
+        if (isOnlineDuel() && bs.localRole === 'p1') {
+          sendArenaNet({ type: 'ACTION_EXEC', attackerSide, targetSide, actionType: 'defend', skillName: sk.defend.name, heal, logMsg: dLog, p1After: serializeParticipant(bs.p1), p2After: serializeParticipant(bs.p2) });
+        }
         updateBattleBars();
         setTimeout(() => advanceArenaTurn(), 1050);
         return;
@@ -5359,19 +5761,27 @@
         target.hp = Math.max(0, target.hp - raw);
         playArenaSfx('hit');
 
-        spawnDmgPopup(defArtId, isUlt ? `必殺 -${raw}!!` : (blocked ? `格擋 -${raw}` : (isCrit ? `暴擊 -${raw}!` : `-${raw}`)), isUlt ? 'text-amber-300 text-3xl' : (blocked ? 'text-sky-300 text-xl' : (isCrit ? 'text-rose-300 text-2xl' : 'text-teal-200 text-xl')));
-        appendBattleLog(isUlt
+        const popupText = isUlt ? `必殺 -${raw}!!` : (blocked ? `格擋 -${raw}` : (isCrit ? `暴擊 -${raw}!` : `-${raw}`));
+        const popupCls = isUlt ? 'text-amber-300 text-3xl' : (blocked ? 'text-sky-300 text-xl' : (isCrit ? 'text-rose-300 text-2xl' : 'text-teal-200 text-xl'));
+        const aLog = isUlt
           ? `${sideLabel}【${actor.meta.name}】施放必殺技【${sk.ult.name}】！對【${target.meta.name}】造成 ${raw} 點毀滅傷害${blocked ? '（防禦技減傷 60%）' : (isCrit ? '（暴擊！）' : '')}！`
-          : `${sideLabel}【${actor.meta.name}】使出【${sk.normal.name}】，對【${target.meta.name}】造成 ${raw} 點傷害${blocked ? '（防禦技減傷 60%）' : (isCrit ? '（暴擊！）' : '')}，靈氣 +35！`
-        );
+          : `${sideLabel}【${actor.meta.name}】使出【${sk.normal.name}】，對【${target.meta.name}】造成 ${raw} 點傷害${blocked ? '（防禦技減傷 60%）' : (isCrit ? '（暴擊！）' : '')}，靈氣 +35！`;
+        spawnDmgPopup(defArtId, popupText, popupCls);
+        appendBattleLog(aLog);
+        if (isOnlineDuel() && bs.localRole === 'p1') {
+          sendArenaNet({ type: 'ACTION_EXEC', attackerSide, targetSide, actionType: isUlt ? 'ultimate' : 'normal', skillName: isUlt ? sk.ult.name : sk.normal.name, popupText, popupCls, logMsg: aLog, p1After: serializeParticipant(bs.p1), p2After: serializeParticipant(bs.p2) });
+        }
         updateBattleBars();
         if (target.hp <= 0) { finishBattle(attackerSide); return; }
         setTimeout(() => advanceArenaTurn(), 850);
       }, delay);
     }
 
-    function finishBattle(winnerSide) {
+    function finishBattle(winnerSide, fromRemote = false) {
       const bs = battleState;
+      if (!fromRemote && isOnlineDuel() && bs.localRole === 'p1') {
+        sendArenaNet({ type: 'FINISH_DUEL', winnerSide });
+      }
       stopBattleTimer();
       bs.over = true; bs.busy = false; bs.actionUnlocked = false;
       syncBattleButtons();
@@ -6326,7 +6736,7 @@
       // Check daily login reward on returning session + auto-save safeguard every 15s & on page exit
       if (appState.loggedIn) checkAndGrantDailyLoginReward(curStudent());
       setInterval(() => { if (appState.loggedIn) saveState(); }, 15000);
-      window.addEventListener('beforeunload', () => saveState());
+      window.addEventListener('beforeunload', () => { saveState(); closeArenaNet(true); });
 
       const btnGachaConfirm = document.getElementById('btn-gacha-confirm');
       if (btnGachaConfirm) {
@@ -6340,6 +6750,8 @@
       // Wire new Host Room & Player 2 Setup buttons
       const btnHostRoom = document.getElementById('btn-host-arena-room');
       if (btnHostRoom) btnHostRoom.addEventListener('click', openHostArenaRoom);
+      const btnLocal2p = document.getElementById('btn-local-2p-mode');
+      if (btnLocal2p) btnLocal2p.addEventListener('click', openLocalTwoPlayerSetup);
       const selP2Stu = document.getElementById('arena-p2-student-select');
       if (selP2Stu) selP2Stu.addEventListener('change', (e) => populateP2BeastOptions(e.target.value));
       const btnCancelP2 = document.getElementById('btn-cancel-p2-setup');
