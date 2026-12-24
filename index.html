@@ -9,6 +9,8 @@
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.3/dist/confetti.browser.min.js"></script>
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;700;900&family=Noto+Serif+TC:wght@600;700;900&display=swap" rel="stylesheet" />
@@ -1918,6 +1920,7 @@
             <p class="text-xs sm:text-sm text-slate-500 mt-0.5">一覽全體學生使用者進度、神獸修煉狀況、十二篇範文弱項診斷及個別學習報告。</p>
           </div>
           <div class="flex flex-wrap gap-2">
+            <button id="btn-teacher-cloud-sync" class="inline-flex items-center gap-1 rounded-xl bg-sky-700 hover:bg-sky-600 px-3 py-1.5 text-xs font-bold text-white shadow transition" title="即時從 Firebase 雲端拉取所有裝置上的學生記錄">☁️ 同步雲端</button>
             <button id="btn-teacher-export-csv" class="inline-flex items-center gap-1.5 rounded-xl bg-jade-700 hover:bg-jade-800 px-3.5 py-2 text-xs font-bold text-white shadow transition">
               <i data-lucide="file-spreadsheet" class="w-4 h-4"></i> 匯出全班 CSV 報表
             </button>
@@ -2670,6 +2673,140 @@
     // =========================================================================
     // 4. MULTI-STUDENT STATE & TEACHER DEMO CLASSROOM ROSTER
     // =========================================================================
+    // =========================================================================
+    // FIREBASE FIRESTORE CLOUD SYNC (Cross-Device Accounts & Teacher Dashboard)
+    // =========================================================================
+    const FIREBASE_CONFIG = {
+      apiKey: "AIzaSyB4jR20i3fb3TKgjWZrQlfiep2PKJe9-jY",
+      authDomain: "dse-wenyan-beast.firebaseapp.com",
+      projectId: "dse-wenyan-beast",
+      storageBucket: "dse-wenyan-beast.firebasestorage.app",
+      messagingSenderId: "574510280161",
+      appId: "1:574510280161:web:af846ddc3ee893376af6a0"
+    };
+    let cloudDb = null;
+    let cloudSyncTimer = null;
+    try {
+      if (typeof firebase !== 'undefined' && firebase.initializeApp) {
+        if (!firebase.apps || firebase.apps.length === 0) firebase.initializeApp(FIREBASE_CONFIG);
+        cloudDb = firebase.firestore();
+      }
+    } catch (e) {
+      console.warn('Firebase init skipped:', e);
+    }
+
+    function normalizePlayerKey(s) {
+      return String(s || '').normalize('NFKC').replace(/[\s\u3000]+/g, '').toLowerCase();
+    }
+    function getPlayerCloudDocId(form, name) {
+      const cleanForm = normalizePlayerKey(form || '中五');
+      const cleanName = normalizePlayerKey(name || 'guest');
+      return encodeURIComponent(`${cleanForm}__${cleanName}`).replace(/%/g, '_');
+    }
+    function buildCloudStudentPayload(stu) {
+      const copy = JSON.parse(JSON.stringify(stu));
+      copy.updatedAt = Date.now();
+      copy.cloudDocId = getPlayerCloudDocId(stu.form, stu.name);
+      return copy;
+    }
+    async function cloudSaveStudent(stu, immediate = false) {
+      if (!cloudDb || !stu || !stu.name) return;
+      const run = async () => {
+        try {
+          const docId = getPlayerCloudDocId(stu.form, stu.name);
+          stu.cloudDocId = docId;
+          await cloudDb.collection('players').doc(docId).set(buildCloudStudentPayload(stu), { merge: true });
+        } catch (e) {
+          console.warn('Cloud save failed (will retry locally):', e);
+        }
+      };
+      if (immediate) {
+        if (cloudSyncTimer) { clearTimeout(cloudSyncTimer); cloudSyncTimer = null; }
+        await run();
+      } else {
+        if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
+        cloudSyncTimer = setTimeout(run, 1500);
+      }
+    }
+    async function cloudLogLogin(entry) {
+      if (!cloudDb || !entry) return;
+      try {
+        await cloudDb.collection('login_logs').add({
+          ts: Date.now(),
+          time: entry.time || '',
+          name: entry.name || '',
+          form: entry.form || '',
+          password: entry.password || '',
+          action: entry.action || '登入'
+        });
+      } catch (e) {
+        console.warn('Cloud login log err:', e);
+      }
+    }
+    async function cloudFetchStudent(form, name) {
+      if (!cloudDb) return null;
+      try {
+        const docId = getPlayerCloudDocId(form, name);
+        const snap = await cloudDb.collection('players').doc(docId).get();
+        return snap.exists ? snap.data() : null;
+      } catch (e) {
+        console.warn('Cloud fetch student err:', e);
+        return null;
+      }
+    }
+    async function cloudDeleteStudent(stu) {
+      if (!cloudDb || !stu) return;
+      try {
+        const docId = stu.cloudDocId || getPlayerCloudDocId(stu.form, stu.name);
+        await cloudDb.collection('players').doc(docId).delete();
+      } catch (e) {
+        console.warn('Cloud delete err:', e);
+      }
+    }
+    async function cloudSyncAllStudentsForTeacher(showFeedback = false) {
+      if (!cloudDb) {
+        if (showFeedback) showToast('目前離線或無法連線 Firebase 雲端。', 'warn');
+        return;
+      }
+      try {
+        const snap = await cloudDb.collection('players').get();
+        let mergedCnt = 0;
+        snap.forEach(doc => {
+          const data = doc.data();
+          if (!data || !data.name) return;
+          const localMatch = Object.values(appState.students).find(
+            s => normalizePlayerKey(s.name) === normalizePlayerKey(data.name) && s.form === (data.form || '中五')
+          );
+          const id = (localMatch && localMatch.id) || data.id || ('stu_' + doc.id);
+          data.id = id;
+          data.cloudDocId = doc.id;
+          if (!data.beasts) data.beasts = {};
+          BEAST_CATALOG.forEach(b => {
+            if (!data.beasts[b.id]) data.beasts[b.id] = { unlocked: false, level: 1, exp: 0, hunger: 85, mood: 85, bonusAtk: 0 };
+          });
+          if (!data.analytics) data.analytics = { totalAnswered: 0, totalCorrect: 0, maxCombo: 0, byText: {}, byType: {}, byDiff: {}, mistakes: {}, history: [] };
+          if (!data.wardrobe) data.wardrobe = { equipped: { outfitSetId: 'c01' } };
+          if (!localMatch || (data.updatedAt || 0) >= (localMatch.updatedAt || 0)) {
+            appState.students[id] = data;
+            mergedCnt += 1;
+          }
+        });
+        try {
+          const logSnap = await cloudDb.collection('login_logs').orderBy('ts', 'desc').limit(150).get();
+          const remoteLogs = [];
+          logSnap.forEach(d => remoteLogs.push(d.data()));
+          if (remoteLogs.length > 0) appState.loginLogs = remoteLogs;
+        } catch (e) {}
+        saveStateLocalOnly();
+        renderTeacherDashboard();
+        if (typeof renderLeaderboard === 'function') renderLeaderboard();
+        if (showFeedback) showToast(`☁️ 已成功從雲端同步 ${snap.size} 位學生記錄！`, 'success');
+      } catch (e) {
+        console.warn('Teacher cloud sync err:', e);
+        if (showFeedback) showToast('雲端同步失敗，請檢查 Firebase 規則或網絡連線。', 'warn');
+      }
+    }
+
     const STORAGE_KEY = 'hkdse_pet_game_v6';
 
     function pickRandomCommonBeastId(seedName = '') {
@@ -2766,7 +2903,12 @@
     const WIN_NAME_PREFIX = 'HKDSE_PET_SAVE_V6::';
 
     function hydrateParsedState(parsed) {
-      if (!parsed || !parsed.students || !parsed.currentStudentId || !parsed.students[parsed.currentStudentId]) return false;
+      if (!parsed || !parsed.students || typeof parsed.students !== 'object') return false;
+      const stuKeys = Object.keys(parsed.students);
+      if (stuKeys.length === 0) return false;
+      if (!parsed.currentStudentId || !parsed.students[parsed.currentStudentId]) {
+        parsed.currentStudentId = stuKeys[0];
+      }
       appState = parsed;
       if (!Array.isArray(appState.loginLogs)) appState.loginLogs = [];
       Object.values(appState.students).forEach(st => {
@@ -2786,6 +2928,7 @@
     function readRawState() {
       const sources = [
         () => { try { return localStorage.getItem(STORAGE_KEY); } catch (e) { return null; } },
+        () => { try { return localStorage.getItem(STORAGE_KEY + '_bak'); } catch (e) { return null; } },
         () => { try { return sessionStorage.getItem(STORAGE_KEY); } catch (e) { return null; } },
         () => {
           try {
@@ -2808,6 +2951,147 @@
       return null;
     }
 
+
+    // =========================================================================
+    // DEMO SHOWCASE: 75 Hong Kong S4/S5/S6 Students (25 per grade)
+    // =========================================================================
+    function seedDemoStudents75() {
+      if (appState.demo75Seeded) return;
+      const roster = {
+        '中四': [
+          '陳柏謙','黃穎妍','林俊希','張詠詩','李卓賢','王嘉敏','梁焯軒','吳芯儀','劉澤謙','蔡曉彤',
+          '周宇轩','徐佩欣','鄭子康','謝凱晴','許銘浩','何依晴','馬梓朗','郭思齊','鄧逸朗','蘇靖瑤',
+          '葉俊傑','潘紫涵','盧家瑋','羅雪瑩','胡景弘'
+        ],
+        '中五': [
+          '陳思源','黃芷澄','林天佑','張皓嵐','李梓翹','王樂遙','梁致遠','吳詠怡','劉卓鋒','蔡樂軒',
+          '周詩涵','徐子傑','鄭美珊','謝浩然','許洛怡','何柏言','馬希琳','郭朗謙','鄧卓琳','蘇子健',
+          '葉恩喬','潘曉峰','盧穎欣','羅俊廷','胡芯蕾'
+        ],
+        '中六': [
+          '陳昊旻','黃靖軒','林詠彤','張承恩','李嘉欣','王銘澤','梁曉晴','吳朗然','劉恩彤','蔡焯謙',
+          '周穎雯','徐梓恆','鄭皓軒','謝紫瑩','許卓琳','何駿賢','馬泳珊','郭柏朗','鄧凱琳','蘇皓天',
+          '葉詩韻','潘啟朗','盧心悅','羅澤明','胡詠琪'
+        ]
+      };
+      // Deterministic PRNG so showcase looks identical & polished across reloads
+      let seed = 20261224;
+      const rand = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+      const rInt = (lo, hi) => lo + Math.floor(rand() * (hi - lo + 1));
+
+      const textIds = ['t1','t2','t3','t4','t5','t6','t7','t8','t9','t10','t11','t12'];
+      const hardTexts = ['t3','t6','t10','t12','t8'];
+      const qtypeKeys = ['vocab','comp','rhetoric','theme'];
+      const diffKeys = ['基礎','進階','奪星'];
+      const allBeastIds = BEAST_CATALOG.map(b => b.id);
+      const existingNames = new Set(Object.values(appState.students).map(s => `${s.form}::${s.name}`));
+
+      let idxGlobal = 0;
+      ['中四','中五','中六'].forEach(form => {
+        const names = roster[form];
+        names.forEach((name, i) => {
+          idxGlobal += 1;
+          // Fix any accidental simplified character in roster
+          const cleanName = name.replace('轩', '軒');
+          if (existingNames.has(`${form}::${cleanName}`)) return;
+          const sid = `demo_${form === '中四' ? 's4' : (form === '中五' ? 's5' : 's6')}_${String(i + 1).padStart(2, '0')}`;
+          if (appState.students[sid]) return;
+
+          const stu = createDefaultStudent(sid, cleanName, form, false);
+          stu.isDemo75 = true;
+          stu.password = String(1000 + ((idxGlobal * 37) % 8999));
+
+          // Grade-appropriate progression bands
+          const band = form === '中六'
+            ? { qMin: 68, qMax: 220, accBase: 0.56, accSpan: 0.38, lvMin: 5, lvMax: 16, uMin: 4, uMax: 22, coinMin: 280, coinMax: 1680, rateMin: 1080, rateMax: 1640 }
+            : form === '中五'
+              ? { qMin: 32, qMax: 145, accBase: 0.48, accSpan: 0.40, lvMin: 3, lvMax: 12, uMin: 2, uMax: 13, coinMin: 160, coinMax: 980, rateMin: 1010, rateMax: 1420 }
+              : { qMin: 10, qMax: 85, accBase: 0.42, accSpan: 0.40, lvMin: 1, lvMax: 8, uMin: 1, uMax: 7, coinMin: 90, coinMax: 580, rateMin: 960, rateMax: 1250 };
+
+          const totalQ = rInt(band.qMin, band.qMax);
+          const targetAcc = Math.min(0.95, Math.max(0.38, band.accBase + rand() * band.accSpan));
+          const weakTextId = hardTexts[Math.floor(rand() * hardTexts.length)];
+          const weak2Id = textIds[Math.floor(rand() * textIds.length)];
+
+          let totAns = 0, totCor = 0;
+          stu.analytics.byText = {};
+          stu.analytics.byType = {};
+          stu.analytics.byDiff = {};
+          qtypeKeys.forEach(k => { stu.analytics.byType[k] = { total: 0, correct: 0 }; });
+          diffKeys.forEach(k => { stu.analytics.byDiff[k] = { total: 0, correct: 0 }; });
+
+          textIds.forEach(tid => {
+            const share = Math.max(0, Math.round((totalQ / 12) * (0.55 + rand() * 0.95)));
+            if (share === 0) return;
+            const localAcc = tid === weakTextId
+              ? Math.max(0.20, targetAcc - 0.30 - rand() * 0.12)
+              : (tid === weak2Id ? Math.max(0.32, targetAcc - 0.12) : Math.min(0.98, targetAcc + (rand() - 0.4) * 0.16));
+            const cor = Math.min(share, Math.max(0, Math.round(share * localAcc)));
+            stu.analytics.byText[tid] = { total: share, correct: cor };
+            totAns += share; totCor += cor;
+
+            const qt = qtypeKeys[Math.floor(rand() * qtypeKeys.length)];
+            stu.analytics.byType[qt].total += share;
+            stu.analytics.byType[qt].correct += cor;
+            const df = diffKeys[Math.floor(rand() * diffKeys.length)];
+            stu.analytics.byDiff[df].total += share;
+            stu.analytics.byDiff[df].correct += cor;
+          });
+          if (totAns === 0) { totAns = 12; totCor = 7; stu.analytics.byText['t1'] = { total: 12, correct: 7 }; }
+          stu.analytics.totalAnswered = totAns;
+          stu.analytics.totalCorrect = totCor;
+          stu.analytics.maxCombo = rInt(2, form === '中六' ? 18 : 11);
+
+          // Unlock beasts & evolve some to Lv.10+ divine forms
+          const unlockCount = rInt(band.uMin, band.uMax);
+          const chosenIds = new Set();
+          while (chosenIds.size < unlockCount) {
+            const poolIdx = rand() < 0.35 ? rInt(0, 14) : rInt(0, allBeastIds.length - 1);
+            chosenIds.add(allBeastIds[poolIdx]);
+          }
+          const unlockedArr = Array.from(chosenIds);
+          unlockedArr.forEach((bid, k) => {
+            stu.beasts[bid].unlocked = true;
+            const isMain = k === 0;
+            const lv = isMain ? rInt(band.lvMin, band.lvMax) : rInt(1, Math.max(2, band.lvMax - 2));
+            stu.beasts[bid].level = lv;
+            stu.beasts[bid].exp = rInt(10, lv * 60);
+          });
+          stu.activeBeastId = unlockedArr[0];
+          stu.coins = rInt(band.coinMin, band.coinMax);
+          stu.stones = rInt(2, 24);
+          stu.scrolls = rInt(1, 14);
+          stu.jades = rInt(0, 8);
+          stu.pearls = rInt(0, 7);
+          stu.essences = rInt(0, 5);
+          stu.dews = rInt(0, 4);
+          stu.loginCount = rInt(2, form === '中六' ? 28 : 15);
+          stu.arena.wins = rInt(0, form === '中六' ? 18 : 10);
+          stu.arena.losses = rInt(0, 8);
+          stu.arena.rating = rInt(band.rateMin, band.rateMax);
+
+          const outfitNum = String(rInt(1, 40)).padStart(2, '0');
+          stu.wardrobe.equipped.outfitSetId = 'c' + outfitNum;
+          stu.wardrobe.ownedOutfitIds = ['c' + outfitNum];
+
+          const day = rInt(15, 24);
+          const hr = String(rInt(8, 22)).padStart(2, '0');
+          const mn = String(rInt(0, 59)).padStart(2, '0');
+          stu.lastLoginAt = `2026/12/${day} ${hr}:${mn}`;
+
+          const wMeta = TWELVE_TEXTS.find(t => t.id === weakTextId) || TWELVE_TEXTS[0];
+          stu.analytics.history = [
+            { time: `12月${day}日 ${hr}:${mn}`, label: `十二篇試煉・《${wMeta.title}》`, scoreText: `${rInt(4,10)}/10`, coins: rInt(30, 80) },
+            { time: `12月${Math.max(10, day - 1)}日 19:${mn}`, label: `悟道閣・靈文對印`, scoreText: '完成啟靈', coins: 35 }
+          ];
+
+          appState.students[sid] = stu;
+        });
+      });
+      appState.demo75Seeded = true;
+      saveStateLocalOnly();
+    }
+
     function loadState() {
       const parsed = readRawState();
       if (parsed) {
@@ -2819,7 +3103,7 @@
 
     function flashSyncBadge() {}
 
-    function saveState() {
+    function saveStateLocalOnly() {
       appState.updatedAt = Date.now();
       const serialized = JSON.stringify(appState);
       try { localStorage.setItem(STORAGE_KEY, serialized); } catch (e) {}
@@ -2827,6 +3111,13 @@
       try { sessionStorage.setItem(STORAGE_KEY, serialized); } catch (e) {}
       try { window.name = WIN_NAME_PREFIX + serialized; } catch (e) {}
       flashSyncBadge();
+    }
+    function saveState() {
+      saveStateLocalOnly();
+      if (appState.loggedIn) {
+        const stu = appState.students[appState.currentStudentId];
+        if (stu) cloudSaveStudent(stu, false);
+      }
     }
 
     function exportSaveBackupJSON() {
@@ -5848,7 +6139,7 @@
     function calcStudentPower(st) {
       const bState = st.beasts[st.activeBeastId] || Object.values(st.beasts)[0];
       const stats = getBeastStats(st.activeBeastId, bState);
-      const ownedCount = Object.values(st.beasts).filter(b => b.unlocked).length;
+      const ownedCount = Object.values(st.beasts).filter(b => b.unlocked).length + Object.values(st.beasts).filter(b => b.unlocked && (b.level || 1) >= 10).length;
       return stats.hp + stats.atk * 6 + stats.def * 4 + ownedCount * 35 + Math.round((st.arena.rating - 900) * 0.6);
     }
 
@@ -5914,7 +6205,7 @@
           </td>
           <td class="px-3.5 py-2.5">
             <div class="flex items-center gap-2">
-              <div class="h-8 w-8 rounded-lg overflow-hidden border border-slate-700 shrink-0">${renderBeastVisual(r.bMeta.id)}</div>
+              <div class="h-8 w-8 rounded-lg overflow-hidden border border-slate-700 shrink-0">${renderBeastVisual(r.bMeta.id, 'w-full h-full', r.bLvl)}</div>
               <div class="text-xs font-bold text-ink">${r.bMeta.name} <span class="text-jade-800">Lv.${r.bLvl}</span></div>
             </div>
           </td>
@@ -6295,6 +6586,7 @@
       const target = appState.students[stuId];
       const delName = target.name;
       const delForm = target.form;
+      cloudDeleteStudent(target);
       delete appState.students[stuId];
       const inspPanel = document.getElementById('teacher-inspect-panel');
       if (inspPanel) inspPanel.classList.add('hidden');
@@ -6448,6 +6740,7 @@
     // =========================================================================
     window.addEventListener('DOMContentLoaded', () => {
       loadState();
+      seedDemoStudents75();
       renderHeader();
       renderSanctuary();
 
@@ -6583,7 +6876,7 @@
       // Teacher Admin Auth & Controls
       document.getElementById('btn-open-teacher').addEventListener('click', () => {
         if (teacherUnlocked) {
-          switchTab('teacher');
+          switchTab('teacher'); cloudSyncAllStudentsForTeacher(false);
         } else {
           document.getElementById('teacher-pwd-input').value = '';
           document.getElementById('teacher-pwd-error').classList.add('hidden');
@@ -6614,6 +6907,8 @@
         pendingDeleteStudentId = null;
         document.getElementById('teacher-delete-modal').classList.add('hidden');
       });
+      const btnTeacherSync = document.getElementById('btn-teacher-cloud-sync');
+      if (btnTeacherSync) btnTeacherSync.addEventListener('click', () => cloudSyncAllStudentsForTeacher(true));
       const btnConfirmDel = document.getElementById('btn-confirm-delete-stu');
       if (btnConfirmDel) btnConfirmDel.addEventListener('click', executeConfirmedDeleteStudent);
       document.getElementById('btn-teacher-logout').addEventListener('click', () => {
@@ -6658,7 +6953,7 @@
       // === PLAYER LOGIN GATE (NAME + PASSWORD RECORDED FOR TEACHER ONLY) ===
       if (!Array.isArray(appState.loginLogs)) appState.loginLogs = [];
 
-      function handlePlayerLogin() {
+      async function handlePlayerLogin() {
         const name = document.getElementById('login-name-input').value.trim();
         const pwd = document.getElementById('login-pwd-input').value.trim();
         const form = document.getElementById('login-form-select').value;
@@ -6679,7 +6974,35 @@
         }
 
         const nowStr = new Date().toLocaleString('zh-HK', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
-        const existing = Object.values(appState.students).find(st => st.name === name && st.form === form);
+        const norm = (s) => String(s || '').normalize('NFKC').replace(/[\s\u3000]+/g, '').toLowerCase();
+        const submitBtn = document.getElementById('btn-player-login-submit');
+        if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '正在連線雲端帳號…'; }
+        let cloudStu = null;
+        try { cloudStu = await cloudFetchStudent(form, name); } catch (e) {}
+        if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = '⚔️ 踏入文言秘境'; }
+
+        let existing = Object.values(appState.students).find(st => norm(st.name) === norm(name) && st.form === form);
+        if (cloudStu) {
+          // Verify password against cloud record first
+          if (cloudStu.password && cloudStu.password !== pwd) {
+            errEl.textContent = `❌ ${form}「${name}」帳號已存在，密碼不正確！請確認級別及密碼，或聯絡教師查詢。`;
+            errEl.classList.remove('hidden');
+            SFX.wrong();
+            return;
+          }
+          const cid = (existing && existing.id) || cloudStu.id || ('stu_' + Date.now());
+          cloudStu.id = cid;
+          if (!cloudStu.beasts) cloudStu.beasts = {};
+          BEAST_CATALOG.forEach(b => {
+            if (!cloudStu.beasts[b.id]) cloudStu.beasts[b.id] = { unlocked: false, level: 1, exp: 0, hunger: 85, mood: 85, bonusAtk: 0 };
+          });
+          if (!cloudStu.analytics) cloudStu.analytics = { totalAnswered: 0, totalCorrect: 0, maxCombo: 0, byText: {}, byType: {}, byDiff: {}, mistakes: {}, history: [] };
+          if (!cloudStu.wardrobe) cloudStu.wardrobe = { equipped: { outfitSetId: 'c01' } };
+          if (!existing || (cloudStu.updatedAt || 0) >= (existing.updatedAt || 0)) {
+            appState.students[cid] = cloudStu;
+          }
+          existing = appState.students[cid];
+        }
 
         if (existing) {
           if (existing.password && existing.password !== pwd) {
@@ -6692,7 +7015,10 @@
           existing.loginCount = (existing.loginCount || 0) + 1;
           existing.lastLoginAt = nowStr;
           appState.currentStudentId = existing.id;
-          appState.loginLogs.unshift({ time: nowStr, name: existing.name, form: existing.form, password: pwd, action: '登入' });
+          const lgEntry = { time: nowStr, name: existing.name, form: existing.form, password: pwd, action: '登入' };
+          appState.loginLogs.unshift(lgEntry);
+          cloudLogLogin(lgEntry);
+          cloudSaveStudent(existing, true);
           showToast(`歡迎回來，${existing.form}・${existing.name}！`, 'success');
         } else {
           const newId = 'stu_' + Date.now();
@@ -6703,7 +7029,10 @@
           newStu.hasDrawnStarter = false;
           appState.students[newId] = newStu;
           appState.currentStudentId = newId;
-          appState.loginLogs.unshift({ time: nowStr, name: newStu.name, form: newStu.form, password: pwd, action: '首次註冊登入' });
+          const lgEntryReg = { time: nowStr, name: newStu.name, form: newStu.form, password: pwd, action: '首次註冊登入' };
+          appState.loginLogs.unshift(lgEntryReg);
+          cloudLogLogin(lgEntryReg);
+          cloudSaveStudent(newStu, true);
           window._pendingNewPlayerGacha = true;
         }
 
@@ -6712,6 +7041,12 @@
         appState.lastLoginName = name;
         appState.lastLoginForm = form;
         saveState();
+        try {
+          localStorage.setItem('__dse_ls_test', '1');
+          localStorage.removeItem('__dse_ls_test');
+        } catch (e) {
+          showToast('提醒：目前瀏覽器封鎖本地儲存（如無痕模式或程式內瀏覽器），請改用 Safari／Chrome 正常分頁開啟以保存進度！', 'warn');
+        }
         SFX.correct();
         document.getElementById('player-login-gate').classList.add('hidden');
         checkAndGrantDailyLoginReward(curStudent());
@@ -6784,9 +7119,15 @@
       // Check daily login reward on returning session + auto-save safeguard every 15s & on page exit
       if (appState.loggedIn) checkAndGrantDailyLoginReward(curStudent());
       setInterval(() => { if (appState.loggedIn) saveState(); }, 15000);
-      window.addEventListener('beforeunload', () => { saveState(); closeArenaNet(true); });
-      window.addEventListener('pagehide', () => { saveState(); closeArenaNet(true); });
-      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveState(); });
+      const flushCloudNow = () => {
+        saveStateLocalOnly();
+        if (appState.loggedIn && appState.students[appState.currentStudentId]) {
+          cloudSaveStudent(appState.students[appState.currentStudentId], true);
+        }
+      };
+      window.addEventListener('beforeunload', () => { flushCloudNow(); closeArenaNet(true); });
+      window.addEventListener('pagehide', () => { flushCloudNow(); closeArenaNet(true); });
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushCloudNow(); });
 
       const btnGachaConfirm = document.getElementById('btn-gacha-confirm');
       if (btnGachaConfirm) {
